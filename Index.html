@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DIY Motion Playground</title>
+<style>
+  body{margin:0;background:#14213d;color:#fff;font-family:"Arial Rounded MT Bold","Trebuchet MS",sans-serif;overflow:hidden}
+  #game{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  video{display:none}
+  canvas{width:min(100vw,177.78vh);height:auto}
+  #panel{position:absolute;text-align:center;background:#14213def;padding:24px 32px;border-radius:24px;max-width:80%}
+  h1{margin:0 0 8px;font-size:clamp(24px,5vw,44px)}
+  p{margin:8px 0;line-height:1.4}
+  button{font:inherit;font-size:24px;padding:14px 36px;margin-top:12px;border:0;border-radius:40px;background:#ffd23f;color:#14213d;cursor:pointer}
+  button:disabled{opacity:.5}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/pose.js" crossorigin="anonymous"></script>
+</head>
+<body>
+<div id="game">
+  <video id="webcam" playsinline muted></video>
+  <canvas id="canvas" width="1280" height="720"></canvas>
+  <div id="panel">
+    <h1>Motion Playground</h1>
+    <p id="msg">Pop the balloons with your hands. Don’t touch the bombs!<br>Gold stars are worth extra. Stand back so the camera sees your arms.</p>
+    <button id="start">Start camera</button>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('webcam'), canvas = $('canvas'), ctx = canvas.getContext('2d');
+const W = 1280, H = 720;
+let state = 'idle', targets = [], bits = [], hands = [null, null];
+let score = 0, combo = 0, countdown = 0, spawnIn = 0, last = 0, flash = 0, best = 0, audio;
+try { best = +localStorage.getItem('motionBest') || 0; } catch (e) {}
+
+function beep(freq, len = .12, type = 'sine') {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(.15, t); g.gain.exponentialRampToValueAtTime(.001, t + len);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t + len);
+}
+
+function newRound() {
+  score = combo = 0; targets = []; bits = [];
+  countdown = 3; spawnIn = 0; state = 'play';
+  $('panel').hidden = true; $('start').disabled = false;
+}
+
+function spawn() {
+  const r = Math.random(), type = r < .15 ? 'bomb' : r < .23 ? 'star' : 'balloon';
+  const ramp = 1 + Math.min(score / 1000, 1);   // speeds up to 2x with score
+  targets.push({ type, x: 100 + Math.random() * (W - 200), y: -60, r: 50,
+    speed: (170 + Math.random() * 130) * ramp * (type === 'star' ? 1.3 : 1),
+    hue: Math.random() * 360 });
+}
+
+function burst(x, y, color, label) {
+  for (let i = 0; i < 16; i++) {
+    const a = i / 16 * Math.PI * 2, s = 150 + Math.random() * 250;
+    bits.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: .6, color });
+  }
+  bits.push({ x, y, vx: 0, vy: -80, life: .9, color: '#fff', label });
+}
+
+// distance from a target to the path a hand moved, so fast swipes still count
+function swept(t, h) {
+  const dx = h.x - h.px, dy = h.y - h.py;
+  const k = Math.max(0, Math.min(1, ((t.x - h.px) * dx + (t.y - h.py) * dy) / (dx * dx + dy * dy || 1)));
+  return Math.hypot(t.x - h.px - k * dx, t.y - h.py - k * dy);
+}
+
+function hit(t) {
+  if (t.type === 'bomb') {
+    score = Math.max(0, score - 30); combo = 0; flash = .35;
+    burst(t.x, t.y, '#ff5a36', '-30'); beep(90, .4, 'sawtooth');
+    return;
+  }
+  combo++;
+  const pts = (t.type === 'star' ? 50 : 10) * Math.min(5, 1 + Math.floor(combo / 5));
+  score += pts;
+  if (score > best) { best = score; try { localStorage.setItem('motionBest', best); } catch (e) {} }
+  burst(t.x, t.y, t.type === 'star' ? '#ffd23f' : `hsl(${t.hue},85%,60%)`, '+' + pts);
+  beep(t.type === 'star' ? 1200 : 450 + Math.min(combo, 15) * 40);
+}
+
+function text(str, x, y, size, color = '#fff', align = 'center') {
+  ctx.font = `bold ${size}px "Arial Rounded MT Bold","Trebuchet MS",sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineWidth = size / 6; ctx.lineJoin = 'round'; ctx.strokeStyle = '#14213d';
+  ctx.strokeText(str, x, y); ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+
+function circle(x, y, r, fill) {
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = fill; ctx.fill();
+  ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.stroke();
+}
+
+function update(dt) {
+  if (countdown > 0) { countdown -= dt; return; }
+  spawnIn -= dt;
+  if (spawnIn <= 0) { spawn(); spawnIn = 1.1 - .6 * Math.min(score / 1000, 1); }
+  targets = targets.filter(t => {
+    t.y += t.speed * dt;
+    if (hands.some(h => h && swept(t, h) < t.r + 35)) { hit(t); return false; }
+    if (t.y > H + t.r) { if (t.type !== 'bomb') combo = 0; return false; }
+    return true;
+  });
+}
+
+function draw(dt) {
+  for (const t of targets) {
+    if (t.type === 'balloon') circle(t.x, t.y, t.r, `hsl(${t.hue},85%,60%)`);
+    else { circle(t.x, t.y, t.r, t.type === 'bomb' ? '#222' : '#ffd23f'); text(t.type === 'bomb' ? '💣' : '⭐', t.x, t.y, 56); }
+  }
+  bits = bits.filter(b => (b.life -= dt) > 0);
+  for (const b of bits) {
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    if (b.label) text(b.label, b.x, b.y, 48);
+    else { ctx.fillStyle = b.color; ctx.fillRect(b.x - 6, b.y - 6, 12, 12); }
+  }
+  for (const h of hands) if (h) { circle(h.x, h.y, 35, 'rgba(255,210,63,.6)'); h.px = h.x; h.py = h.y; }
+  if (flash > 0) { flash -= dt; ctx.fillStyle = 'rgba(255,60,30,.4)'; ctx.fillRect(0, 0, W, H); }
+  if (state !== 'play') return;
+  text(`Score ${score}`, 30, 50, 48, '#fff', 'left');
+  text(`Best ${best}`, W - 30, 50, 48, '#fff', 'right');
+  if (combo >= 5) text(`${combo} in a row! x${Math.min(5, 1 + Math.floor(combo / 5))}`, W / 2, 50, 40, '#ffd23f');
+  if (countdown > 0) text(Math.ceil(countdown), W / 2, H / 2, 220, '#ffd23f');
+}
+
+function onResults(res) {
+  const now = performance.now(), dt = Math.min((now - last) / 1000 || 0, .1);
+  last = now;
+  if (state === 'loading') newRound();
+  ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+  ctx.drawImage(res.image, 0, 0, W, H); ctx.restore();
+  hands = [19, 20].map((n, i) => {
+    const p = res.poseLandmarks && res.poseLandmarks[n];
+    if (!p || p.visibility < .5) return null;
+    const x = (1 - p.x) * W, y = p.y * H, prev = hands[i];
+    return { x, y, px: prev ? prev.px : x, py: prev ? prev.py : y };
+  });
+  if (state === 'play') update(dt);
+  draw(dt);
+}
+
+function fail(err) {
+  state = 'idle'; $('panel').hidden = false; $('start').hidden = true;
+  $('msg').textContent = `The camera or tracking couldn’t start (${err.message || err.name}). Check your internet and camera permission, then reload.`;
+}
+
+async function startCamera() {
+  state = 'loading';
+  $('start').disabled = true; $('msg').textContent = 'Loading camera and body tracking…';
+  try {
+    const pose = new Pose({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${f}` });
+    pose.setOptions({ modelComplexity: 1, smoothLandmarks: true, minDetectionConfidence: .5, minTrackingConfidence: .5 });
+    pose.onResults(onResults);
+    await new Camera(video, { onFrame: () => pose.send({ image: video }), width: W, height: H }).start();
+  } catch (err) { fail(err); }
+}
+
+let started = false;
+$('start').onclick = () => {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+  if (!started) { started = true; startCamera(); }
+  else newRound();
+};
+</script>
+</body>
+</html>
